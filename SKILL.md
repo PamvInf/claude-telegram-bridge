@@ -74,7 +74,7 @@ git clone https://github.com/jcordon5/claude-telegram-bridge.git ~/.claude/skill
 Run a quick check before relying on it:
 
 ```bash
-python3 ~/.claude/skills/telegram-bridge/scripts/telegram.py status
+py ~/.claude/skills/telegram-bridge/scripts/telegram.py status
 ```
 
 - If it prints `configured: yes` → it's ready; go to **Usage**.
@@ -94,7 +94,7 @@ Give them these steps, then run the commands you can:
    so a chat exists.
 3. **Find the chat id** — you run:
    ```bash
-   TELEGRAM_BOT_TOKEN=<token> python3 .../scripts/telegram.py chat-id
+   TELEGRAM_BOT_TOKEN=<token> py .../scripts/telegram.py chat-id
    ```
    It prints the recent chats' ids. The user confirms which is theirs.
 4. **Save the config inside the skill** — copy `.env.example` to `.env` in the
@@ -109,7 +109,7 @@ Give them these steps, then run the commands you can:
    Never commit the token (the skill's `.env` is gitignored).
 5. **Test it** (you run this):
    ```bash
-   python3 .../scripts/telegram.py test
+   py .../scripts/telegram.py test
    ```
    It sends a progress message and then a confirmation question; ask the user to
    reply in Telegram. If you see `Two-way OK` and the reply printed, it works.
@@ -136,22 +136,23 @@ Config is read from the skill's own `.env`, so these work from any directory:
 
 ```bash
 # progress / info (non-blocking)
-python3 .../scripts/telegram.py notify "Done with step 3/7: M3 endpoints. Running tests."
+py .../scripts/telegram.py notify "Done with step 3/7: M3 endpoints. Running tests."
 
 # blocking question — prints the user's reply to stdout, then you act on it
-ANSWER=$(python3 .../scripts/telegram.py ask "Rename Gap → NonConformity now? (yes/no)")
+ANSWER=$(py .../scripts/telegram.py ask "Rename Gap → NonConformity now? (yes/no)")
 # → use $ANSWER literally to decide what to do; exit code 3 means no reply (don't assume)
 
 # helpers
-python3 .../scripts/telegram.py status     # configured?
-python3 .../scripts/telegram.py chat-id     # discover chat ids
-python3 .../scripts/telegram.py test        # end-to-end check
+py .../scripts/telegram.py status     # configured?
+py .../scripts/telegram.py chat-id     # discover chat ids
+py .../scripts/telegram.py test        # end-to-end check
 ```
 
 Notes:
 - `ask` blocks (long-polling) up to `TELEGRAM_ASK_TIMEOUT` (default 6h) so it
   survives the user being away. Exit code `0` = answered (reply on stdout),
-  `3` = timed out (don't assume — park the work), `2` = not configured.
+  `3` = timed out (don't assume — park the work), `2` = not configured,
+  `4` = conversation was closed/aborted mid-ask (a `/close` or stop).
 - Keep messages short and human; the user reads them on a phone.
 - This is a side channel, not a log — send what a human actually wants to know.
 
@@ -171,7 +172,8 @@ there; surface it once, concisely.
 ```bash
 # Run in the BACKGROUND (e.g. Claude Code's run_in_background). It long-polls
 # Telegram and blocks — pure network, ZERO model tokens while idle.
-python3 .../scripts/telegram.py listen
+# --name opens/reclaims a CONVERSATION (see "Conversations" below).
+py .../scripts/telegram.py listen --name "deploy milestone 3"
 ```
 
 Exit codes drive the loop:
@@ -211,33 +213,76 @@ Mostly no, with three caveats:
 - Locally: stop/kill the background `listen` task (e.g. Claude Code's task-stop),
   or just don't relaunch it after the next message.
 
-### Multiple sessions — automatic (plug & play, on by default)
+### Conversations — multiple parallel runs (on by default)
 
-You **don't manage any of this**. Multi-session routing is the default: just use
-`notify` / `ask` / `listen` exactly as above and the skill takes care of it.
+Each time you start a `listen` loop you open a **conversation**: a stable numeric
+id + a descriptive name (from `--name`, else the project dir). The bot announces
+it (`🆕 Nueva conversación id: N — name`) and you can list the open ones. Run one
+`listen` per Claude session you want to drive from Telegram; the broker (a single
+detached `getUpdates` consumer, auto-started) routes each of your messages to the
+right conversation's inbox. State lives in `~/.telegram-bridge/`.
 
-Under the hood, the first command that needs it **auto-starts a detached broker**
-(a single `getUpdates` consumer, so N sessions never race the consume-once
-queue), each session **auto-names itself** after its project directory, and
-outbound messages are **auto-tagged** `[name]`. The broker survives the session
-that spawned it and **shuts itself down** once no session has been live for a
-while. State lives in `~/.telegram-bridge/` (outside any repo).
+When you start a conversation, pass `--context` (a one-line summary of what the
+run is about, so `/contexto N` is useful from the first moment — Claude sets it
+at creation, not the user). `--name` is **optional**: if omitted, the conversation
+name defaults to the **working directory** name; pass it only to override that. If
+you
+genuinely have nothing to summarise yet, you may omit `--context` and the script
+**auto-fills it from a README in the working dir** — it looks in cwd only (it does
+**not** walk up parent dirs) and takes its first lines, truncated (no summarization,
+pure stdlib). If there's no README in the dir, `/contexto` just stays empty. Prefer
+a real one-line summary when you have one. An existing conversation keeps its
+context on reclaim unless you pass a new `--context`.
 
-So in practice, per session, this is all you run — same as single-session:
+A conversation announces itself once when **created** (`🆕` + the open-conversations
+list). On **reclaim** (every `listen` relaunch, i.e. after every message) it stays
+**silent** — you already know which one is active until you switch. (Opt back into
+the `↩️ Reanudada` echo with `TELEGRAM_ANNOUNCE_RECLAIM=1`.) Your next message is
+acknowledged by the broker either way.
 
 ```bash
-python3 .../scripts/telegram.py listen            # auto: broker + session = dir name
-python3 .../scripts/telegram.py notify "tests ok"  # auto-tagged "[DCIBERID] tests ok"
+# per Claude session (run in the BACKGROUND):
+py .../scripts/telegram.py listen --name "deploy m3" --context "migrar endpoints m3, falta plan de rollback"  # opens conversation #1
+py .../scripts/telegram.py notify "tests ok"              # auto-tagged "[#1 deploy m3] tests ok"
 ```
 
-The user targets a session from Telegram by (in priority order):
-1. **Reply** to one of its tagged messages → that session (cleanest, zero typing).
-2. **`name: ...`** prefix where `name` is a live session.
-3. **`/sessions`** → inline-keyboard menu to pick the active session.
-4. **stop word** → stops the targeted/active session.
-5. otherwise → the active session, or the only live one; if ambiguous it asks.
+From Telegram you target a conversation by (priority order):
+1. **`/id N`** — switch the active conversation to `N` **and replay a one-paragraph
+   digest** (its context summary + Claude's last output), so you resume in context.
+   Stays active until changed/closed.
+2. **Reply** to one of its `[#N name]` tagged messages → that conversation.
+3. **`#N: …`** or **`name: …`** prefix → that conversation.
+4. **`/sessions`** → inline-keyboard menu to pick.
+5. otherwise → the active conversation, or the only live one; if none, it's **free**
+   and you're asked to pick.
 
-Overrides (rarely needed): `--session NAME` (or `TELEGRAM_SESSION`) to set the
-name explicitly; `TELEGRAM_NO_BROKER=1` to force the old direct single-session
-mode; `telegram.py broker-stop` to stop the daemon now; `telegram.py sessions`
-to list live ones.
+Other commands (from Telegram):
+- **`/list`** — open conversations as **inline buttons** (active ✅ + idle time);
+  tap one to see its context.
+- **`/contexto N`** — the short context summary Claude wrote (see `set-context`).
+- **`/close`** (no arg) — **inline button menu** to pick which conversation to
+  close. **`/close N`** closes `N` directly; a stop word closes the active one.
+  Closing cuts its `listen` flow and bot comms, announces which one + why, and
+  auto-switches the active one to the next open conversation (else **free**). The
+  "Activa ahora" line shows **only when the active conversation actually changed**
+  — closing a non-active one stays silent (no redundant echo).
+
+Lifecycle: a conversation whose `listen` loop hasn't heartbeated in
+`TELEGRAM_CONV_TTL` (default **1h**) is **auto-closed for inactivity** (same
+announce + auto-switch). Closing is heartbeat-driven, so a loop that's quietly
+working is never killed — only one whose owning process is gone.
+
+Claude-side helpers (per conversation):
+```bash
+py .../scripts/telegram.py set-context "reproducir bug de órdenes duplicadas"  # feeds /contexto N
+py .../scripts/telegram.py close                 # self-close this conversation when done
+```
+
+Notes:
+- **Exit 4 from `ask` or `listen`** means the conversation was **closed/aborted**
+  (a `/close` or stop enqueued STOP) — treat as "stopped", not "no reply"; don't
+  relaunch `listen` for a closed conversation.
+- Overrides (rarely needed): `--session NAME` / `TELEGRAM_SESSION` to set the
+  internal key (e.g. two loops in the same dir); `TELEGRAM_NO_BROKER=1` for legacy
+  direct single-session mode (no conversations); `broker-stop` to stop the daemon;
+  `sessions` to list conversations.
